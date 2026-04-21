@@ -1,0 +1,12 @@
+<article class="card">
+  <img [src]="event().cover" loading="lazy" alt="{{ event().title }}" />
+
+  <div class="info">
+    <h3 class="title">{{ event().title }}</h3>
+    <time class="date">{{ event().start | date:'dd MMM, HH:mm' }}</time>
+
+    <button class="btn" [class.loading]="loading" (click)="onInterest()" [disabled]="loading">
+      {{ loading ? '...' : 'Пойду' }}
+    </button>
+  </div>
+</article>
