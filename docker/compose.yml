@@ -1,0 +1,102 @@
+version: '3.8'
+
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    container_name: kutor-db
+    environment:
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_NAME: ${DB_NAME}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: kutor-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    container_name: kutor-minio
+    ports:
+      - "9000:9000" # API
+      - "9001:9001" # Console UI
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD}
+    command: server /data --console-address ":9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:9000/minio/health/live" ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  rust_engine:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.rust
+    container_name: kutor-rust
+    ports:
+      - "3001:3001"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - RUST_LOG=info
+      - SQLX_OFFLINE=true
+    volumes:
+      - ./rust_engine/src:/app/src:ro
+      - ./rust_engine/queries:/app/queries:ro
+      - ./rust_engine/.sqlx:/.sqlx:ro # offline mode cache
+      - ./rust_engine/migrations:/app/migrations:ro # для применения миграций
+    depends_on:
+      db:
+        condition: service_healthy
+    command: cargo watch -x run
+    restart: unless-stopped
+
+  telegram_bot:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.rust # тот же образ, что и для API
+    container_name: kutor-bot
+    environment:
+      - TELOXIDE_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - RUST_LOG=info
+      - SQLX_OFFLINE=true
+      - MODE=bot # флаг, чтобы main.rs запустил бота, а не HTTP-сервер
+    volumes:
+      - ./rust_engine/src:/app/src:ro
+      - ./rust_engine/queries:/app/queries:ro
+      - ./rust_engine/.sqlx:/.sqlx:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: cargo run --bin telegram_bot # или используйте флаг --mode bot
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  miniodata:

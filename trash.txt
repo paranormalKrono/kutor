@@ -1,0 +1,424 @@
+
+// ===== /recommendations =====
+#[instrument(skip(bot, msg, deps))]
+pub async fn recommendations_command(
+    bot: Bot,
+    msg: Message,
+    deps: DependencyMap,
+) -> ResponseResult<()> {
+    let state = deps.get::<AppState>().unwrap();
+
+    // Конвертация UserId
+    let user_id = match msg.from().and_then(|u| tg_user_id_to_app(u.id).ok()) {
+        Some(uid) => uid,
+        None => {
+            bot.send_message(msg.chat.id, "❌ Ошибка авторизации.")
+                .await?;
+            return Ok(());
+        }
+    };
+
+    let req = RecReq {
+        user_id: Some(user_id),
+        limit: 5,
+        ..Default::default()
+    };
+
+    let key = req.cache_key("recs:user");
+
+    match state
+        .cache
+        .cached(&key, 600, || async {
+            state
+                .services
+                .recommendations
+                .get_for_user(user_id, &req)
+                .await
+        })
+        .await
+    {
+        Ok(events) => {
+            if let Some(event) = events.first() {
+                send_event_card(bot, msg.chat.id, event).await?;
+            } else {
+                bot.send_message(msg.chat.id, "📭 Пока нет рекомендаций.")
+                    .await?;
+            }
+        }
+        Err(e) => {
+            error!(error = ?e, "Recommendations failed");
+            bot.send_message(msg.chat.id, "❌ Ошибка загрузки.").await?;
+        }
+    }
+
+    Ok(())
+}
+
+// ===== /archive =====
+#[instrument(skip(bot, msg, deps))]
+pub async fn archive_command(bot: Bot, msg: Message, deps: DependencyMap) -> ResponseResult<()> {
+    let state = deps.get::<AppState>().unwrap();
+
+    let req = GetArchiveReq {
+        limit: 5,
+        ..Default::default()
+    };
+
+    match state.services.event.get_archive(&req).await {
+        Ok(resp) => {
+            if let Some(event) = resp.items.first() {
+                send_event_card(bot, msg.chat.id, event).await?;
+            } else {
+                bot.send_message(msg.chat.id, "📁 Архив пуст.").await?;
+            }
+        }
+        Err(e) => {
+            error!("Archive error: {}", e);
+            bot.send_message(msg.chat.id, "❌ Ошибка.").await?;
+        }
+    }
+
+    Ok(())
+}
+
+
+// ===== /search =====
+#[instrument(skip(bot, msg, deps))]
+pub async fn search_command(
+    bot: Bot,
+    msg: Message,
+    cmd: BotCommand,
+    deps: DependencyMap,
+) -> ResponseResult<()> {
+    let state = deps.get::<AppState>().unwrap();
+
+    let req = match cmd.into_search_req() {
+        Ok(r) => r,
+        Err(e) => {
+            bot.send_message(msg.chat.id, format!("❌ {}", e)).await?;
+            return Ok(());
+        }
+    };
+
+    let key = req.cache_key("events:search");
+
+    match state
+        .cache
+        .cached(&key, 300, || async {
+            state.services.event.search(&req).await
+        })
+        .await
+    {
+        Ok(resp) => {
+            if let Some(event) = resp.items.first() {
+                send_event_card(bot, msg.chat.id, event).await?;
+            } else {
+                bot.send_message(msg.chat.id, "📭 Ничего не найдено.")
+                    .await?;
+            }
+        }
+        Err(e) => {
+            error!("Search failed: {}", e);
+            bot.send_message(msg.chat.id, "❌ Ошибка поиска.").await?;
+        }
+    }
+
+    Ok(())
+}
+
+
+// ===== Inline-кнопки (callback) =====
+#[instrument(skip(q, bot, deps))]
+pub async fn callback_handler(
+    q: CallbackQuery,
+    bot: Bot,
+    deps: DependencyMap,
+) -> ResponseResult<()> {
+    let Some(data) = &q.data else { return Ok(()) };
+    let state = deps.get::<AppState>().unwrap();
+
+    // Всегда отвечаем на callback
+    bot.answer_callback_query(&q.id).await?;
+
+    // Конвертация UserId
+    let user_id = match tg_user_id_to_app(q.from.id) {
+        Ok(uid) => uid,
+        Err(_) => return Ok(()),
+    };
+
+    let parts: Vec<&str> = data.split(':').collect();
+
+    match parts.as_slice() {
+        ["will_go", event_uuid] => handle_will_go(&bot, &q, state, user_id, event_uuid).await,
+        ["dislike", event_uuid] => handle_dislike(&bot, &q, state, user_id, event_uuid).await,
+        ["nav", "next"] | ["nav", "prev"] => handle_pagination(&bot, &q, state).await,
+        ["search", payload] => handle_search_callback(&bot, &q, state, payload).await,
+        _ => {
+            warn!("Unknown callback: {}", data);
+            Ok(())
+        }
+    }
+}
+
+// ===== Обработчики отдельных кнопок =====
+
+#[instrument(skip(bot, q, state))]
+async fn handle_will_go(
+    bot: &Bot,
+    q: &CallbackQuery,
+    state: &AppState,
+    user_id: UserId,
+    event_uuid: &str,
+) -> ResponseResult<()> {
+    let event_id: EventId = match event_uuid.parse::<i64>().map(UserId::from) {
+        Ok(id) => id,
+        Err(_) => {
+            bot.send_message(q.from.id, "❌ Неверный ID").await?;
+            return Ok(());
+        }
+    };
+
+    // Вызов сервиса (ошибки логируем, но не роняем)
+    if let Err(e) = state
+        .services
+        .social
+        .mark_interest(user_id, event_id, true)
+        .await
+    {
+        warn!("Mark interest failed: {}", e);
+    }
+
+    // Инвалидация кэша (асинхронно)
+    tokio::spawn({
+        let cache = state.cache.clone();
+        async move {
+            let _ = cache.invalidate_event(event_id, None).await;
+        }
+    });
+
+    // Обновляем кнопку
+    if let Some(msg) = &q.message {
+        let keyboard = keyboards::event_card(event_id, true);
+        let _ = bot
+            .edit_message_reply_markup(msg.chat.id, msg.id)
+            .reply_markup(keyboard)
+            .await;
+    }
+
+    let _ = bot.send_message(q.from.id, "✅ Добавлено!").await;
+    Ok(())
+}
+
+#[instrument(skip(bot, q, state))]
+async fn handle_dislike(
+    bot: &Bot,
+    q: &CallbackQuery,
+    state: &AppState,
+    user_id: UserId,
+    event_uuid: &str,
+) -> ResponseResult<()> {
+    let event_id: EventId = match event_uuid.parse::<i64>().map(UserId::from) {
+        Ok(id) => id,
+        Err(_) => return Ok(()),
+    };
+
+    if let Err(e) = state
+        .services
+        .recommendations
+        .mark_dislike(user_id, event_id)
+        .await
+    {
+        warn!("Mark dislike failed: {}", e);
+    }
+
+    // Инвалидация
+    tokio::spawn({
+        let cache = state.cache.clone();
+        async move {
+            let _ = cache
+                .invalidate_search_patterns(&SearchReq::default())
+                .await;
+        }
+    });
+
+    if let Some(msg) = &q.message {
+        let _ = bot
+            .edit_message_text(msg.chat.id, msg.id, "🙈 Скрыто.")
+            .await;
+    }
+    Ok(())
+}
+
+#[instrument(skip(bot, q, state))]
+async fn handle_pagination(bot: &Bot, q: &CallbackQuery, state: &AppState) -> ResponseResult<()> {
+    if let Some(msg) = &q.message {
+        let user_id = match tg_user_id_to_app(q.from.id) {
+            Ok(uid) => uid,
+            Err(_) => return Ok(()),
+        };
+
+        let req = RecReq {
+            user_id: Some(user_id),
+            limit: 5,
+            ..Default::default()
+        };
+
+        let key = req.cache_key("recs:user");
+        let events = match state
+            .cache
+            .cached(&key, 600, || async {
+                state
+                    .services
+                    .recommendations
+                    .get_for_user(user_id, &req)
+                    .await
+            })
+            .await
+        {
+            Ok(e) => e,
+            Err(_) => return Ok(()),
+        };
+
+        if let Some(event) = events.first() {
+            let _ = send_event_card(bot.clone(), msg.chat.id, event).await;
+        }
+    }
+    Ok(())
+}
+
+#[instrument(skip(bot, q, state))]
+async fn handle_search_callback(
+    bot: &Bot,
+    q: &CallbackQuery,
+    state: &AppState,
+    payload: &str,
+) -> ResponseResult<()> {
+    if let Some(msg) = &q.message {
+        // Парсинг из callback-данных
+        let parts: Vec<&str> = payload.split(':').collect();
+        if parts.len() < 2 {
+            return Ok(());
+        }
+
+        let city = parts[1].to_string();
+        let tag = parts
+            .get(2)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let limit = parts
+            .get(3)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(10);
+
+        let req = SearchReq {
+            query: None,
+            date_from: None,
+            date_to: None,
+            tag,
+            tag_ids: None,
+            lat: None,
+            lon: None,
+            radius_km: None,
+            channel_id: None,
+            status: None,
+            limit,
+            cursor: None,
+            lang: None,
+        };
+
+        let key = req.cache_key("events:search");
+        let resp = match state
+            .cache
+            .cached(&key, 300, || async {
+                state.services.event.search(&req).await
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+
+        if let Some(event) = resp.items.first() {
+            let _ = send_event_card(bot, msg.chat.id, event).await;
+        } else {
+            let _ = bot.send_message(msg.chat.id, "📭 Ничего не найдено").await;
+        }
+    }
+    Ok(())
+}
+
+
+    /// Конвертация в доменные Request-типы с валидацией
+    pub fn into_search_req(
+        self,
+    ) -> Result<crate::types::requests::SearchReq, crate::app::app_error::AppError> {
+        use crate::app::app_error::AppError;
+        use crate::types::requests::SearchReq;
+
+        match self {
+            BotCommand::Search { city, tag, limit } => {
+                // Валидация города (базовая)
+                if city.is_empty() || city.len() > 100 {
+                    return Err(AppError::BadRequest("Invalid city name".into()));
+                }
+
+                // Валидация тега, если есть
+                if let Some(ref t) = tag {
+                    if !t.is_empty() && t.len() > 50 {
+                        return Err(AppError::BadRequest("Invalid tag".into()));
+                    }
+                }
+
+                // Валидация лимита
+                let limit = limit.unwrap_or(10);
+                if limit > 100 {
+                    return Err(AppError::BadRequest("Limit too high".into()));
+                }
+
+                Ok(SearchReq {
+                    query: None,
+                    date_from: None,
+                    date_to: None,
+                    tag,
+                    tag_ids: None,
+                    lat: None,
+                    lon: None,
+                    radius_km: None,
+                    channel_id: None,
+                    status: None,
+                    limit,
+                    cursor: None,
+                    lang: None,
+                })
+            }
+            _ => Err(AppError::BadRequest("Expected /search command".into())),
+        }
+    }
+
+
+    
+
+pub fn event_card(event_id: EventId, user_will_go: bool) -> InlineKeyboardMarkup {
+    // Парсим URL один раз
+    let ticket_url = Url::parse("https://example.com/ticket")
+        .unwrap_or_else(|_| Url::parse("https://example.com").unwrap());
+
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            InlineKeyboardButton::callback(
+                if user_will_go {
+                    "✅ Пойду"
+                } else {
+                    "🎫 Пойду"
+                },
+                format!("will_go:{}", event_id.0),
+            ),
+            InlineKeyboardButton::callback("❌ Не интересно", format!("dislike:{}", event_id.0)),
+        ],
+        vec![InlineKeyboardButton::url("🎟 Купить билет", ticket_url)],
+        vec![
+            InlineKeyboardButton::callback("⬅️ Назад", "nav:prev"),
+            InlineKeyboardButton::callback("Вперёд ➡️", "nav:next"),
+        ],
+    ])
+}

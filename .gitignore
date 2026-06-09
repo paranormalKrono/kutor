@@ -1,0 +1,68 @@
+# ===== ENV =====
+.env
+.env.local
+.env.*.local
+
+# ===== RUST =====
+/target/
+**/*.rs.bk
+Cargo.lock  # раскомментируйте, если это библиотека
+
+# ===== PYTHON =====
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.python-version
+
+# ===== ANGULAR / NODE =====
+node_modules/
+.angular/
+.angular/cache/
+dist/
+tmp/
+out-tsc/
+pnpm-lock.yaml  # оставьте, если хотите коммитить лок
+
+# ===== IDE =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ===== SQLX =====
+# НЕ игнорируем .sqlx/ — он нужен для offline mode!
+# Но можно игнорировать временные файлы
+rust-engine/.sqlx/*.tmp
+
+# ===== DOCKER =====
+# volumes не коммитим, но docker-compose.yml — да
+
+# ===== LOGS =====
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ===== TEST / COVERAGE =====
+coverage/
+.nyc_output/
+*.lcov
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== MISC =====
+*.bak
+*.tmp
+*.temp

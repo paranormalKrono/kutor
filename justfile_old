@@ -1,0 +1,297 @@
+set dotenv-load := true
+set export := true
+
+init-env:
+    @test -f .env || cp .env.example .env
+    @echo "✅ .env создан"
+
+python-install:
+    @echo "🐍 Python venv + deps..."
+    python -m venv .venv
+    .venv/bin/pip install --upgrade pip
+    .venv/bin/pip install -e ./python_api/
+    .venv/bin/pip install -e "./python_api/[dev]"
+    @echo "✅ Python готов"
+
+rust-install:
+    @echo "🦀 Rust build + sqlx offline..."
+    cd rust_engine && cargo build
+    cd rust_engine && cargo sqlx prepare --workspace -- --all-targets
+    @echo "✅ Rust готов"
+
+rust-migrate:
+    @echo "🔄 sqlx migrate..."
+    cd rust_engine && sqlx migrate run
+    @echo "✅ Миграции Rust применены"
+
+angular-install:
+    @echo "🅰️ pnpm install..."
+    cd angular_app && corepack enable && pnpm install --frozen-lockfile
+    @echo "✅ Angular готов"
+
+angular-run:
+    cd angular_app && ng serve
+
+migrate-new +name:
+    cd rust_engine && sqlx migrate add "{{ name }}"
+
+# === ПРОВЕРКИ ===
+check-env:
+    @test -f .env || (echo "❌ .env отсутствует. Запусти: just init-env" && exit 1)
+    @echo "✅ .env существует"
+
+check-python:
+    @.venv/bin/python -c "import fastapi, sqlalchemy, pydantic" 2>/dev/null || (echo "❌ Python deps не установлены. Запусти: just python-install" && exit 1)
+    @echo "✅ Python зависимости готовы"
+
+check-rust:
+    @cd rust_engine && cargo check --quiet || (echo "❌ Rust не собирается. Запусти: just rust-install" && exit 1)
+    @echo "✅ Rust компилируется"
+
+check-angular:
+    @test -d angular_app/node_modules || (echo "❌ Angular deps не установлены. Запусти: just angular-install" && exit 1)
+    @echo "✅ Angular зависимости готовы"
+
+# === ВСПОМОГАТЕЛЬНЫЕ ===
+clean:
+    rm -rf .venv python_api/__pycache__
+    cd rust_engine && cargo clean
+    cd angular_app && rm -rf node_modules .angular
+    @echo "🧹 Очистка завершена"
+
+
+# ===== Docker / БД =====
+
+# Запуск БД + Redis (в фоне)
+db-up:
+    @echo "🐳 Запускаем PostgreSQL + Redis..."
+    docker-compose up -d db redis
+    @echo "⏳ Ожидаем готовности БД..."
+    @until docker exec kutor-db pg_isready -U ${DB_USER} -d ${DB_NAME} >/dev/null 2>&1; do \
+        echo "  ⏳ Ждём PostgreSQL..."; \
+        sleep 1; \
+    done
+    @echo "✅ БД готова: ${DATABASE_URL}"
+
+# Остановка БД + Redis
+db-down:
+    @echo "🛑 Останавливаем БД..."
+    docker-compose down db redis
+
+# Перезапуск (данные сохранятся в volume)
+db-restart:
+    @echo "🔄 Перезапускаем БД..."
+    docker-compose restart db redis
+
+# ⚠️ Полное удаление БД (данные будут потеряны!)
+db-reset:
+    @echo "⚠️⚠️⚠️ УДАЛЕНИЕ ВСЕХ ДАННЫХ БД ⚠️⚠️⚠️"
+    @read -p "Продолжить? (yes/no): " confirm && [ "$$confirm" = "yes" ] || (echo "Отменено" && exit 1)
+    docker-compose down -v db
+    docker volume rm -f kutor_pgdata 2>/dev/null || true
+    @echo "🔄 Создаём чистую БД..."
+    just db-up
+    @echo "✅ БД сброшена"
+
+# Применение миграций (sqlx)
+db-migrate:
+    @echo "🔄 Применяем миграции..."
+    @# Загружаем .env, если есть
+    @if [ -f .env ]; then set -a; source .env; set +a; fi
+    cd rust_engine && sqlx migrate run
+    @echo "✅ Миграции применены"
+
+# Полная инициализация: запуск + миграции
+db-init: db-up db-migrate
+    @echo "✅ БД инициализирована и готова"
+
+# Подключиться к БД через psql
+db-shell:
+    @echo "🔌 Подключаемся к БД..."
+    docker exec -it kutor-db psql -U ${DB_USER} -d ${DB_NAME}
+
+# Посмотреть логи БД
+db-logs:
+    docker-compose logs -f db
+
+# Проверка подключения (обновлённая версия)
+check-db:
+    @# Ждём, пока БД ответит
+    @until docker exec kutor-db pg_isready -U ${DB_USER} -d ${DB_NAME} >/dev/null 2>&1; do \
+        echo "⏳ Ждём БД..."; \
+        sleep 1; \
+    done
+    @# Проверяем через Python (если нужно)
+    @.venv/bin/python -c "import asyncpg, asyncio; asyncio.run(asyncpg.connect('${DATABASE_URL}'))" 2>/dev/null || (echo "❌ Нет подключения" && exit 1)
+    @echo "✅ БД доступна"
+
+# ===== Обновляем существующие команды =====
+
+# Быстрая проверка всего
+verify: check-env check-python check-rust check-angular check-db check-migrations
+    @echo "🟢 Все проверки пройдены"
+
+check-migrations:
+    @cd rust_engine && sqlx migrate info >/dev/null 2>&1 || (echo "❌ Миграции не применены или sqlx не настроен. Запусти: just db-migrate" && exit 1)
+    @echo "✅ Миграции применены"
+
+
+# ===== Локальная БД (без Docker) =====
+
+# Запуск локальной БД (инструкции)
+db-local-help:
+    @echo "📋 Запуск локальной PostgreSQL:"
+    @echo ""
+    @echo "macOS (Homebrew):"
+    @echo "  brew install postgresql@15"
+    @echo "  brew services start postgresql@15"
+    @echo "  createuser -s $$DB_USER"
+    @echo "  createdb -O $$DB_USER $$DB_NAME"
+    @echo ""
+    @echo "Linux (Ubuntu):"
+    @echo "  sudo apt install postgresql postgresql-contrib libpq-dev"
+    @echo "  sudo -u postgres createuser -s $$DB_USER"
+    @echo "  sudo -u postgres createdb -O $$DB_USER $$DB_NAME"
+    @echo ""
+    @echo "После установки:"
+    @echo "  just db-migrate"
+
+# Применить миграции локально
+db-migrate-local:
+    @echo "🔄 Применяем миграции (локально)..."
+    @# Загружаем .env
+    @if [ -f .env ]; then set -a; source .env; set +a; fi
+    cd rust_engine && sqlx migrate run
+    @echo "✅ Миграции применены к локальной БД"
+
+# Сброс локальной БД (⚠️ удалит все данные!)
+db-reset-local:
+    @echo "⚠️ СБРОС ЛОКАЛЬНОЙ БД: ${DB_NAME}"
+    @read -p "Продолжить? (yes/no): " confirm && [ "$$confirm" = "yes" ] || (echo "Отменено" && exit 1)
+    @# Удаляем и создаём заново
+    @if command -v dropdb >/dev/null 2>&1; then \
+        dropdb --if-exists ${DB_NAME} 2>/dev/null || true; \
+        createdb -O ${DB_USER} ${DB_NAME}; \
+        echo "🔄 БД пересоздана"; \
+    else \
+        echo "❌ PostgreSQL CLI не найден. Установи postgresql-client"; \
+        exit 1; \
+    fi
+    just db-migrate-local
+    @echo "✅ Локальная БД сброшена"
+
+# Подключиться к локальной БД
+db-shell-local:
+    @echo "🔌 Подключаемся к локальной БД..."
+    psql -U ${DB_USER} -d ${DB_NAME} -h localhost
+
+# Экспорт/импорт для бэкапа
+db-dump-local:
+    @echo "💾 Экспорт локальной БД..."
+    pg_dump -U ${DB_USER} -d ${DB_NAME} -h localhost -f backup_$(shell date +%Y%m%d_%H%M%S).sql
+
+db-restore-local +file:
+    @echo "♻️ Импорт из {{file}}..."
+    psql -U ${DB_USER} -d ${DB_NAME} -h localhost -f {{file}}
+
+# ===== ПРОВЕРКА ЗАВИСИМОСТЕЙ =====
+
+# Проверить все основные зависимости
+check-deps:
+    @echo "🔍 Проверка зависимостей..."
+    @just _check_dep "Rust" "rustc" "1.75"
+    @just _check_dep "Cargo" "cargo" "1.75"
+    @just _check_dep "PostgreSQL" "psql" "15"
+    @just _check_dep "Redis" "redis-server" "7"
+    @just _check_dep "Python" "python3" "3.11"
+    @just _check_dep "pnpm" "pnpm" "8"
+    @just _check_dep "Node.js" "node" "18"
+    @just _check_dep "just" "just" "1"
+    @just _check_dep "sqlx-cli" "sqlx" "0.7"
+    @just _check_dep "Docker" "docker" "24"
+    @just _check_dep "Docker Compose" "docker-compose" "2"
+    @echo "🟢 Все зависимости установлены"
+
+# ===== УСТАНОВКА ЗАВИСИМОСТЕЙ =====
+
+# Rust (через rustup)
+install-rust:
+    @echo "🦀 Устанавливаем Rust..."
+    @if command -v rustup >/dev/null 2>&1; then \
+        rustup update stable; \
+    else \
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y; \
+        echo "⚠️ Перезапусти терминал или выполни: source $$HOME/.cargo/env"; \
+    fi
+    @rustup default stable
+    @echo "✅ Rust установлен"
+
+# PostgreSQL
+install-postgres:
+    @just _install "PostgreSQL" "postgresql@15" "postgresql-15 libpq-dev" \
+        "Скачай с https://www.postgresql.org/download/windows/"
+    @echo "✅ PostgreSQL установлен. Не забудь:"
+    @echo "   - Создать пользователя: createuser -s ${DB_USER:-kutor}"
+    @echo "   - Создать БД: createdb -O ${DB_USER:-kutor} ${DB_NAME:-kutor_dev}"
+
+# Redis
+install-redis:
+    @just _install "Redis" "redis" "redis-server" "null"
+    @echo "✅ Redis установлен. Запусти: redis-server"
+
+# Python 3.11+
+install-python:
+    @if command -v pyenv >/dev/null 2>&1; then \
+        echo "🐍 Устанавливаем Python 3.11 через pyenv..."; \
+        pyenv install 3.11.0 --skip-existing; \
+        pyenv local 3.11.0; \
+    else \
+        just _install "Python" "python@3.11" "python3.11 python3.11-venv" \
+            "Скачай с https://www.python.org/downloads/"; \
+    fi
+    @echo "✅ Python установлен"
+
+# Node.js + pnpm
+install-node:
+    @if command -v nvm >/dev/null 2>&1; then \
+        echo "🟢 Устанавливаем Node 18 через nvm..."; \
+        nvm install 18 && nvm use 18; \
+    else \
+        just _install "Node.js" "node@18" "nodejs npm" \
+            "Скачай с https://nodejs.org/"; \
+    fi
+    @echo "📦 Устанавливаем pnpm..."
+    npm install -g pnpm
+    @echo "✅ Node.js + pnpm установлены"
+
+# just (task runner)
+install-just:
+    @echo "⚡ Устанавливаем just..."
+    @if command -v cargo >/dev/null 2>&1; then \
+        cargo install just; \
+    else \
+        echo "❌ cargo не найден. Сначала установи Rust: just install-rust"; \
+        exit 1; \
+    fi
+    @echo "✅ just установлен"
+
+# sqlx-cli
+install-sqlx:
+    @echo "🗄️ Устанавливаем sqlx-cli..."
+    cargo install sqlx-cli --features postgres --force
+    @echo "✅ sqlx-cli установлен"
+
+# ===== ВСЁ ВМЕСТЕ =====
+
+# Установить все зависимости для локальной разработки
+install-deps: install-rust install-postgres install-redis install-python install-node install-just install-sqlx
+    @echo "🎉 Все зависимости установлены!"
+    @echo "💡 Теперь выполни: just setup"
+
+# Полная настройка проекта
+setup: init-env check-deps python-install rust-install angular-install db-up db-migrate
+    @echo "🚀 Проект полностью настроен!"
+
+# Быстрая проверка перед коммитом
+pre-commit: check-deps check-rust check-python check-angular
+    @echo "✅ Готово к коммиту"

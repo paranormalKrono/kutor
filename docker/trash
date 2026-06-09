@@ -1,0 +1,48 @@
+
+
+  #python_api:
+  #  build:
+  #    context: .
+  #    dockerfile: docker/Dockerfile.python
+  #  container_name: kutor-api
+  #  ports:
+  #    - "8000:8000"
+  #  environment:
+  #    - DATABASE_URL=${ASYNC_DATABASE_URL}
+  #    - REDIS_URL=${REDIS_URL}
+  #    - RUST_ENGINE_URL=${RUST_ENGINE_URL}
+  #    - JWT_SECRET=${JWT_SECRET}
+  #    - APP_ENV=${APP_ENV:-development}
+  #    - MINIO_ENDPOINT=${MINIO_ENDPOINT}
+  #    - MINIO_ACCESS_KEY=${MINIO_USER}
+  #    - MINIO_SECRET_KEY=${MINIO_PASSWORD}
+  #    - MINIO_BUCKET=${MINIO_BUCKET}
+  #  volumes:
+  #    - ./python_api/src:/app/src:ro
+  #  depends_on:
+  #    db:
+  #      condition: service_healthy
+  #    redis:
+  #      condition: service_healthy
+  #  command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+  #  restart: unless-stopped
+
+  
+    angular_app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.angular
+    container_name: kutor-frontend
+    ports:
+      - "4200:4200"
+    volumes:
+      - ./angular_app:/app
+      - /app/node_modules
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+      - WATCHPACK_POLLING=true
+      - NODE_ENV=development
+      - API_BASE_URL=http://localhost:3001 # для dev
+    depends_on:
+      - rust_engine
+    restart: unless-stopped
